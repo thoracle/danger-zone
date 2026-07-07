@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DANGER ZONE</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;height:100%;
+    font-family:"Courier New",Courier,monospace;user-select:none;cursor:crosshair}
+  canvas#gl{display:block;position:absolute;inset:0}
+  .green{color:#38ff44;text-shadow:0 0 6px rgba(56,255,68,.8),0 0 14px rgba(56,255,68,.35)}
+  #hud{position:absolute;inset:0;pointer-events:none}
+  #score{position:absolute;top:14px;left:22px;font-size:20px;font-weight:bold;letter-spacing:2px;white-space:pre}
+  #hiscore{position:absolute;top:14px;right:22px;font-size:20px;font-weight:bold;letter-spacing:2px;text-align:right;white-space:pre}
+  #radar{position:absolute;top:8px;left:50%;transform:translateX(-50%)}
+  #msg{position:absolute;top:170px;left:50%;transform:translateX(-50%);
+    font-size:18px;font-weight:bold;letter-spacing:3px}
+  #blocked{position:absolute;bottom:12%;left:50%;transform:translateX(-50%);
+    font-size:16px;font-weight:bold;letter-spacing:3px}
+  #reticle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
+  #overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;background:rgba(0,0,0,.35);text-align:center}
+  #overlay h1{font-size:min(9vw,72px);letter-spacing:14px;margin:0 0 10px;font-weight:bold}
+  #overlay .sub{font-size:18px;letter-spacing:3px;margin:6px 0}
+  #overlay .keys{font-size:14px;letter-spacing:2px;margin-top:26px;line-height:2}
+  .blink{animation:blink 1s steps(2,start) infinite}
+  @keyframes blink{to{visibility:hidden}}
+  #crack{position:absolute;inset:0;pointer-events:none}
+  /* CRT flavor: scanlines + vignette + faint green wash */
+  #crt{position:absolute;inset:0;pointer-events:none;
+    background:
+      radial-gradient(ellipse at center, rgba(0,40,0,.0) 55%, rgba(0,0,0,.55) 100%),
+      repeating-linear-gradient(0deg, rgba(0,0,0,.22) 0px, rgba(0,0,0,.22) 1px, transparent 1px, transparent 3px);
+    mix-blend-mode:normal}
+  .hidden{display:none !important}
+</style>
+<script type="importmap">
+  {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+  <div id="score" class="green">SCORE  000000
+LIVES  &#9650;&#9650;&#9650;</div>
+  <div id="hiscore" class="green">HIGH  000000</div>
+  <canvas id="radar" width="150" height="150"></canvas>
+  <div id="msg" class="green"></div>
+  <div id="blocked" class="green"></div>
+  <svg id="reticle" width="120" height="120" viewBox="0 0 120 120">
+    <g stroke="#38ff44" stroke-width="2" fill="none" opacity="0.9">
+      <path d="M40 30 L40 14 L80 14 L80 30"/>
+      <path d="M40 90 L40 106 L80 106 L80 90"/>
+      <path d="M60 40 L60 52 M60 68 L60 80 M48 60 L56 60 M64 60 L72 60"/>
+    </g>
+  </svg>
+  <canvas id="crack"></canvas>
+</div>
+<div id="overlay">
+  <h1 class="green">DANGER ZONE</h1>
+  <div class="sub green">1000 &#9650; TANK &nbsp;&nbsp; 2000 &#9650; MISSILE</div>
+  <div class="sub green">3000 &#9650; SUPERTANK &nbsp;&nbsp; 5000 &#9650; SAUCER</div>
+  <div class="sub green blink" id="pressStart" style="margin-top:34px">PRESS ENTER OR CLICK TO START</div>
+  <div class="keys green">&#8593;/W FORWARD &nbsp; &#8595;/S REVERSE &nbsp; &#8592;&#8594;/A D ROTATE<br>SPACE / CLICK &mdash; FIRE</div>
+</div>
+<div id="crt"></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================== CONSTANTS ============================== */
+const GREEN      = 0x38ff44;
+const WORLD_R    = 2600;      // skyline radius
+const RADAR_RANGE= 380;
+const PLAYER_R   = 3;
+const START_LIVES= 3;
+const BONUS_AT   = 15000;
+
+/* ============================== RENDERER =============================== */
+const renderer = new THREE.WebGLRenderer({canvas:document.getElementById('gl'), antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+
+const scene  = new THREE.Scene();
+scene.background = new THREE.Color(0x000400);
+scene.fog = new THREE.Fog(0x000400, 140, 650);   // depth cueing: nearer = brighter
+const camera = new THREE.PerspectiveCamera(52, innerWidth/innerHeight, 0.1, 8000);
+camera.position.set(0,2.6,0);
+
+const lineMat = new THREE.LineBasicMaterial({color:GREEN});
+const skyMat  = new THREE.LineBasicMaterial({color:GREEN, fog:false});  // skyline is "infinitely far"
+function wire(geo){ return new THREE.LineSegments(new THREE.EdgesGeometry(geo), lineMat); }
+
+addEventListener('resize',()=>{
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+  crackCv.width = innerWidth; crackCv.height = innerHeight;
+});
+
+/* ====================== SKYLINE (mountains, moon, volcano) ============= */
+// Follows the player's position (infinitely distant) but not rotation.
+const skyline = new THREE.Group(); scene.add(skyline);
+
+// deterministic rand
+let seed = 1337;
+const rnd = ()=> (seed = (seed*16807)%2147483647)/2147483647;
+
+{ // horizon line
+  const pts=[]; for(let i=0;i<=90;i++){const a=i/90*Math.PI*2;
+    pts.push(new THREE.Vector3(Math.sin(a)*WORLD_R,0,Math.cos(a)*WORLD_R));}
+  skyline.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), skyMat));
+}
+{ // jagged mountain range: alternating valley / peak
+  const pts=[]; const N=140;
+  for(let i=0;i<=N;i++){
+    const a=i/N*Math.PI*2;
+    const h=(i%2===0)?0:120+rnd()*430;
+    pts.push(new THREE.Vector3(Math.sin(a)*WORLD_R, h, Math.cos(a)*WORLD_R));
+  }
+  skyline.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), skyMat));
+}
+
+// Volcano — flat-topped peak with a crater notch, erupting particles
+const volcano = new THREE.Group();
+{
+  const a = 0.85;                       // world direction of the volcano
+  const shape=[[-420,0],[-90,430],[-40,360],[0,410],[40,360],[90,430],[420,0]]
+    .map(p=>new THREE.Vector3(p[0],p[1],0));
+  volcano.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(shape), skyMat));
+  volcano.position.set(Math.sin(a)*(WORLD_R-30), 0, Math.cos(a)*(WORLD_R-30));
+  volcano.lookAt(0,0,0);
+  skyline.add(volcano);
+}
+const N_LAVA=18;
+const lavaPos=new Float32Array(N_LAVA*3), lavaVel=[];
+for(let i=0;i<N_LAVA;i++){ lavaPos[i*3]=0; lavaPos[i*3+1]=380; lavaPos[i*3+2]=0;
+  lavaVel.push({x:(rnd()-0.5)*90, y:80+rnd()*160, delay:rnd()*2}); }
+const lavaGeo=new THREE.BufferGeometry();
+lavaGeo.setAttribute('position', new THREE.BufferAttribute(lavaPos,3));
+const lava=new THREE.Points(lavaGeo,
+  new THREE.PointsMaterial({color:GREEN,size:3,sizeAttenuation:false,fog:false}));
+volcano.add(lava);
+function updateLava(dt,t){
+  for(let i=0;i<N_LAVA;i++){
+    const v=lavaVel[i];
+    if(t<v.delay) continue;
+    lavaPos[i*3]  += v.x*dt;
+    lavaPos[i*3+1]+= v.y*dt;
+    v.y -= 220*dt;
+    if(lavaPos[i*3+1]<300){                       // fell back into the cone
+      lavaPos[i*3]=(rnd()-0.5)*50; lavaPos[i*3+1]=385;
+      v.x=(rnd()-0.5)*90; v.y=80+rnd()*160;
+    }
+  }
+  lavaGeo.attributes.position.needsUpdate=true;
+}
+
+{ // crescent moon
+  const outer=new THREE.EllipseCurve(0,0,110,110,-1.8,1.8,false).getPoints(28);
+  const inner=new THREE.EllipseCurve(52,0,86,96, 1.62,-1.62,true).getPoints(28);
+  const moon=new THREE.LineLoop(
+    new THREE.BufferGeometry().setFromPoints([...outer,...inner]), skyMat);
+  const a=-2.3;
+  moon.position.set(Math.sin(a)*(WORLD_R-100), 780, Math.cos(a)*(WORLD_R-100));
+  moon.lookAt(0,700,0);
+  skyline.add(moon);
+}
+
+/* ============================== OBSTACLES ============================== */
+// Indestructible pyramids and blocks, as in the original.
+const obstacles=[];
+{
+  const geoms=[
+    {g:new THREE.ConeGeometry(7,12,4),  y:6,  r:7},   // tall pyramid
+    {g:new THREE.ConeGeometry(9,7,4),   y:3.5,r:9},   // short wide pyramid
+    {g:new THREE.BoxGeometry(10,10,10), y:5,  r:8},   // tall block
+    {g:new THREE.BoxGeometry(12,5,12),  y:2.5,r:9},   // short block
+  ];
+  for(let i=0;i<46;i++){
+    const t=geoms[Math.floor(rnd()*geoms.length)];
+    let x,z,ok=false,tries=0;
+    while(!ok && tries++<50){
+      const ang=rnd()*Math.PI*2, d=60+rnd()*760;
+      x=Math.sin(ang)*d; z=Math.cos(ang)*d;
+      ok=obstacles.every(o=>Math.hypot(o.x-x,o.z-z)>45);
+    }
+    const m=wire(t.g); m.position.set(x,t.y,z); m.rotation.y=rnd()*Math.PI;
+    scene.add(m);
+    obstacles.push({x,z,r:t.r});
+  }
+}
+function hitObstacle(x,z,r){
+  for(const o of obstacles) if(Math.hypot(o.x-x,o.z-z)<o.r+r) return o;
+  return null;
+}
+
+/* ============================== AUDIO ================================== */
+let actx=null, engineGain=null, engineOsc=null;
+function initAudio(){
+  if(actx) return;
+  actx=new (window.AudioContext||window.webkitAudioContext)();
+  engineOsc=actx.createOscillator(); engineOsc.type='sawtooth'; engineOsc.frequency.value=42;
+  engineGain=actx.createGain(); engineGain.gain.value=0;
+  engineOsc.connect(engineGain).connect(actx.destination); engineOsc.start();
+}
+function noiseBuf(dur){
+  const b=actx.createBuffer(1,actx.sampleRate*dur,actx.sampleRate);
+  const d=b.getChannelData(0);
+  for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  return b;
+}
+function sfxFire(hi=900){
+  if(!actx) return;
+  const o=actx.createOscillator(),g=actx.createGain();
+  o.type='square'; o.frequency.setValueAtTime(hi,actx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(110,actx.currentTime+0.14);
+  g.gain.setValueAtTime(0.18,actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+0.16);
+  o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime+0.18);
+}
+function sfxBoom(big){
+  if(!actx) return;
+  const s=actx.createBufferSource(); s.buffer=noiseBuf(big?1.1:0.5);
+  const f=actx.createBiquadFilter(); f.type='lowpass';
+  f.frequency.setValueAtTime(big?900:1400,actx.currentTime);
+  f.frequency.exponentialRampToValueAtTime(60,actx.currentTime+(big?1.0:0.45));
+  const g=actx.createGain();
+  g.gain.setValueAtTime(big?0.6:0.4,actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+(big?1.1:0.5));
+  s.connect(f).connect(g).connect(actx.destination); s.start();
+}
+let saucerOsc=null,saucerLfo=null,saucerGain=null;
+function startSaucerHum(){
+  if(!actx||saucerOsc) return;
+  saucerOsc=actx.createOscillator(); saucerOsc.type='sine'; saucerOsc.frequency.value=340;
+  saucerLfo=actx.createOscillator(); saucerLfo.frequency.value=6;
+  const lg=actx.createGain(); lg.gain.value=140;                 // warble depth
+  saucerLfo.connect(lg).connect(saucerOsc.frequency);
+  saucerGain=actx.createGain(); saucerGain.gain.value=0.04;
+  saucerOsc.connect(saucerGain).connect(actx.destination);
+  saucerOsc.start(); saucerLfo.start();
+}
+function stopSaucerHum(){
+  if(!saucerOsc) return;
+  saucerOsc.stop(); saucerLfo.stop();
+  saucerOsc=saucerLfo=saucerGain=null;
+}
+// Dropship thruster: detuned saw pair (beating engine tone) through a lowpass,
+// amplitude-throbbed by an LFO (rotor-wash pulse), plus a filtered-noise rumble.
+// Pitch and filter follow altitude from updateDropship.
+let dropSnd=null;
+function startDropHum(){
+  if(!actx||dropSnd) return;
+  const o1=actx.createOscillator(); o1.type='sawtooth'; o1.frequency.value=110;
+  const o2=actx.createOscillator(); o2.type='sawtooth'; o2.frequency.value=113.5;
+  const filt=actx.createBiquadFilter(); filt.type='lowpass';
+  filt.frequency.value=420; filt.Q.value=4;
+  const thr=actx.createGain(); thr.gain.value=1;               // throb stage
+  const lfo=actx.createOscillator(); lfo.type='sine'; lfo.frequency.value=10;
+  const lfoG=actx.createGain(); lfoG.gain.value=0.45;
+  lfo.connect(lfoG).connect(thr.gain);
+  const ns=actx.createBufferSource(); ns.buffer=noiseBuf(2); ns.loop=true;
+  const nf=actx.createBiquadFilter(); nf.type='lowpass'; nf.frequency.value=140;
+  const ng=actx.createGain(); ng.gain.value=0.8;
+  const amp=actx.createGain(); amp.gain.value=0.05;
+  o1.connect(filt); o2.connect(filt); filt.connect(thr);
+  ns.connect(nf).connect(ng).connect(thr);
+  thr.connect(amp).connect(actx.destination);
+  o1.start(); o2.start(); lfo.start(); ns.start();
+  dropSnd={o1,o2,lfo,ns,filt,amp};
+}
+function stopDropHum(){
+  if(!dropSnd) return;
+  const s=dropSnd; dropSnd=null;
+  const t=actx.currentTime;
+  s.amp.gain.setValueAtTime(s.amp.gain.value,t);
+  s.amp.gain.exponentialRampToValueAtTime(0.001,t+0.5);       // fade into the distance
+  setTimeout(()=>{ try{s.o1.stop();s.o2.stop();s.lfo.stop();s.ns.stop();}catch(e){} },550);
+}
+function sfxTouchdown(){
+  if(!actx) return;
+  const t=actx.currentTime;
+  const o=actx.createOscillator(),g=actx.createGain();          // ground thump
+  o.type='sine'; o.frequency.setValueAtTime(90,t);
+  o.frequency.exponentialRampToValueAtTime(35,t+0.25);
+  g.gain.setValueAtTime(0.4,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+0.3);
+  o.connect(g).connect(actx.destination); o.start(); o.stop(t+0.32);
+  const s=actx.createBufferSource(); s.buffer=noiseBuf(0.5);    // dust blast hiss
+  const f=actx.createBiquadFilter(); f.type='highpass'; f.frequency.value=1200;
+  const ng=actx.createGain(); ng.gain.setValueAtTime(0.1,t);
+  ng.gain.exponentialRampToValueAtTime(0.001,t+0.5);
+  s.connect(f).connect(ng).connect(actx.destination); s.start();
+}
+function sfxThud(){
+  if(!actx) return;
+  const o=actx.createOscillator(),g=actx.createGain();
+  o.type='triangle'; o.frequency.value=70;
+  g.gain.setValueAtTime(0.25,actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+0.12);
+  o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime+0.13);
+}
+
+/* ============================== MODELS ================================= */
+// 4-sided frustum with faces axis-aligned: a box whose sides all slope inward
+// toward the top — the basic facet the original's models are built from.
+// wTop/wBot = widths, h = height, zs = length-to-width stretch.
+function frustum(wTop,wBot,h,zs){
+  const g=new THREE.CylinderGeometry(wTop/Math.SQRT2, wBot/Math.SQRT2, h, 4);
+  g.rotateY(Math.PI/4);
+  g.scale(1,1,zs);
+  return g;
+}
+function buildTank(supertank){
+  const g=new THREE.Group();
+  // treads: trapezoid prisms, slanted at front and rear
+  const tl=wire(frustum(1.7,2.0,2.4,4.4)); tl.position.set(-4.2,1.2,0); g.add(tl);
+  const tr=wire(frustum(1.7,2.0,2.4,4.4)); tr.position.set( 4.2,1.2,0); g.add(tr);
+  // hull: sloped glacis all around
+  const hull=wire(frustum(4.6,6.6,2.6, supertank?1.7:1.55)); hull.position.y=2.2; g.add(hull);
+  if(supertank){
+    // near-pyramid turret, longer profile
+    const tur=wire(frustum(0.9,3.4,2.2,1.2)); tur.position.set(0,4.4,0.6); g.add(tur);
+    const gun=wire(new THREE.BoxGeometry(0.55,0.55,7.5)); gun.position.set(0,4.2,-5.7); g.add(gun);
+  }else{
+    // low flattened turret
+    const tur=wire(frustum(2.2,3.6,1.5,1.25)); tur.position.set(0,4.0,0.7); g.add(tur);
+    const gun=wire(new THREE.BoxGeometry(0.55,0.55,7)); gun.position.set(0,3.9,-5.5); g.add(gun);
+  }
+  return g;
+}
+function buildMissile(){
+  const g=new THREE.Group();
+  const body=wire(new THREE.ConeGeometry(1.6,7,4));
+  body.rotation.x=-Math.PI/2; g.add(body);              // nose toward -z
+  const finV=wire(new THREE.BoxGeometry(0.3,5,2.6)); finV.position.z=2.4; g.add(finV);
+  const finH=wire(new THREE.BoxGeometry(5,0.3,2.6)); finH.position.z=2.4; g.add(finH);
+  return g;
+}
+function buildDropship(){
+  const g=new THREE.Group();
+  const body=wire(frustum(7,4.6,3,1.9)); g.add(body);              // flared clamshell hull
+  const cab =wire(frustum(2.6,3.6,1.6,1)); cab.position.set(0,2.3,-3.2); g.add(cab);
+  const wl=wire(new THREE.BoxGeometry(6,0.4,3)); wl.position.set(-6,1.2,0); wl.rotation.z= 0.5; g.add(wl);
+  const wr=wire(new THREE.BoxGeometry(6,0.4,3)); wr.position.set( 6,1.2,0); wr.rotation.z=-0.5; g.add(wr);
+  const fin=wire(new THREE.BoxGeometry(0.4,2.4,3)); fin.position.set(0,2.6,4.2); g.add(fin);
+  return g;
+}
+function buildSaucer(){
+  const g=new THREE.Group();
+  const disk=wire(new THREE.CylinderGeometry(1.8,5,1.6,8)); g.add(disk);
+  const dome=wire(new THREE.CylinderGeometry(0.9,1.8,1.1,8)); dome.position.y=1.3; g.add(dome);
+  return g;
+}
+function bulletMesh(){
+  return wire(new THREE.BoxGeometry(0.8,0.8,2));
+}
+
+/* ============================== GAME STATE ============================= */
+const player={x:0,z:0,rot:0};
+let state='title';           // title | playing | dying | gameover
+let score=0, lives=START_LIVES, bonusGiven=false;
+let hiscore=+(localStorage.getItem('bz_hiscore')||0);
+let enemy=null, saucer=null, dropship=null;
+let playerBullet=null, enemyBullet=null;
+let spawnTimer=1.5, saucerTimer=12, dieTimer=0, blockedTimer=0;
+const debris=[];
+let elapsed=0;
+
+const scoreEl=document.getElementById('score');
+const hiEl=document.getElementById('hiscore');
+const msgEl=document.getElementById('msg');
+const blockedEl=document.getElementById('blocked');
+const overlayEl=document.getElementById('overlay');
+const crackCv=document.getElementById('crack');
+crackCv.width=innerWidth; crackCv.height=innerHeight;
+const crackCtx=crackCv.getContext('2d');
+
+function fmt(n){ return String(n).padStart(6,'0'); }
+function refreshHud(){
+  scoreEl.textContent=`SCORE  ${fmt(score)}\nLIVES  ${'▲'.repeat(Math.max(0,lives))}`;
+  hiEl.textContent=`HIGH  ${fmt(hiscore)}`;
+}
+refreshHud();
+
+function addScore(n){
+  score+=n;
+  if(!bonusGiven && score>=BONUS_AT){ bonusGiven=true; lives++; }
+  if(score>hiscore){ hiscore=score; localStorage.setItem('bz_hiscore',hiscore); }
+  refreshHud();
+}
+
+/* ============================== INPUT ================================== */
+const keys=new Set();
+addEventListener('keydown',e=>{
+  initAudio(); if(actx&&actx.state==='suspended') actx.resume();
+  if(e.code==='Enter' && state!=='playing' && state!=='dying') startGame();
+  if(e.code==='Space'){ e.preventDefault(); fire(); }
+  keys.add(e.code);
+});
+addEventListener('keyup',e=>keys.delete(e.code));
+addEventListener('mousedown',()=>{
+  initAudio(); if(actx&&actx.state==='suspended') actx.resume();
+  if(state==='title'||state==='gameover') startGame(); else fire();
+});
+
+function startGame(){
+  score=0; lives=START_LIVES; bonusGiven=false;
+  player.x=0; player.z=0; player.rot=0;
+  clearCombat(); spawnTimer=1.2; saucerTimer=10+rnd()*10;
+  state='playing';
+  overlayEl.classList.add('hidden');
+  refreshHud();
+}
+function clearCombat(){
+  if(enemy){ scene.remove(enemy.mesh); enemy=null; }
+  if(saucer){ scene.remove(saucer.mesh); saucer=null; stopSaucerHum(); }
+  if(dropship){ scene.remove(dropship.mesh); dropship=null; stopDropHum(); }
+  if(playerBullet){ scene.remove(playerBullet.mesh); playerBullet=null; }
+  if(enemyBullet){ scene.remove(enemyBullet.mesh); enemyBullet=null; }
+}
+
+/* ============================== SHOOTING =============================== */
+function fire(){
+  if(state!=='playing' || playerBullet) return;
+  const dx=-Math.sin(player.rot), dz=-Math.cos(player.rot);
+  const m=bulletMesh();
+  m.position.set(player.x+dx*4, 2, player.z+dz*4);
+  m.rotation.y=player.rot;
+  scene.add(m);
+  playerBullet={mesh:m,vx:dx*95,vz:dz*95,life:3.2};
+  sfxFire(900);
+}
+function enemyFire(ex,ez,rot){
+  if(enemyBullet) return;
+  const dx=-Math.sin(rot), dz=-Math.cos(rot);
+  const m=bulletMesh();
+  m.position.set(ex+dx*8, 2, ez+dz*8);
+  m.rotation.y=rot;
+  scene.add(m);
+  enemyBullet={mesh:m,vx:dx*70,vz:dz*70,life:5};
+  sfxFire(500);
+}
+
+/* ============================== ENEMIES ================================ */
+function spawnEnemy(){
+  let type='tank';
+  if(score>=5000 && rnd()<0.28) type='missile';
+  else if(score>=3000 && rnd()<0.45) type='super';
+
+  let x,z,tries=0;
+  do{
+    if(type==='missile'){
+      // missiles attack head-on: spawn far out, nearly aligned with your heading
+      const j=player.rot+(rnd()-0.5)*0.25, d=380+rnd()*60;
+      x=player.x-Math.sin(j)*d; z=player.z-Math.cos(j)*d;
+    }else{
+      const ang=rnd()*Math.PI*2, d=230+rnd()*90;
+      x=player.x+Math.sin(ang)*d; z=player.z+Math.cos(ang)*d;
+    }
+  }while(hitObstacle(x,z,10) && tries++<30);
+
+  const mesh=(type==='missile')?buildMissile():buildTank(type==='super');
+  mesh.position.set(x,0,z);
+  scene.add(mesh);
+  const rot0=(type==='missile')?Math.atan2(-(player.x-x),-(player.z-z)):rnd()*Math.PI*2;
+  enemy={type,x,z,rot:rot0,mesh,
+         cool:2+rnd()*2, avoid:0, avoidDir:1,
+         speed:type==='missile'?46:(type==='super'?17:9),
+         turn: type==='missile'?2.6:(type==='super'?1.1:0.7),
+         pts:  type==='missile'?2000:(type==='super'?3000:1000),
+         weave:rnd()*10, dropped:type==='missile'};
+  if(!enemy.dropped){                    // tanks arrive by dropship (cosmetic)
+    mesh.position.y=80;
+    spawnDropship(x,z,rot0);
+  }
+}
+function spawnDropship(x,z,rot){
+  const m=buildDropship();
+  m.position.set(x,87,z); m.rotation.y=rot;
+  scene.add(m);
+  dropship={mesh:m, y:87, phase:'descend', hold:0.6};
+  startDropHum();
+}
+function updateDropship(dt){
+  const d=dropship;
+  if(d.phase==='descend'){
+    d.y-=28*dt;
+    if(enemy && !enemy.dropped) enemy.mesh.position.y=Math.max(0,d.y-7);
+    if(d.y<=7){
+      d.y=7; d.phase='hold';
+      if(enemy && !enemy.dropped) enemy.mesh.position.y=0;
+      sfxTouchdown();
+    }
+  }else if(d.phase==='hold'){
+    d.hold-=dt;
+    if(d.hold<=0){
+      d.phase='ascend';
+      if(enemy) enemy.dropped=true;      // cargo released, tank goes live
+    }
+  }else{
+    d.y+=40*dt;
+    if(d.y>170){ scene.remove(d.mesh); dropship=null; stopDropHum(); return; }
+  }
+  d.mesh.position.y=d.y;
+  if(dropSnd){                                       // thrusters follow altitude
+    const f=45+d.y*0.8;
+    dropSnd.o1.frequency.value=f;
+    dropSnd.o2.frequency.value=f*1.03;
+    dropSnd.filt.frequency.value=250+d.y*4;
+    dropSnd.lfo.frequency.value=(d.phase==='hold')?6:9+d.y*0.05;
+  }
+}
+function spawnSaucer(){
+  const a=rnd()*Math.PI*2, d=150+rnd()*150;
+  const mesh=buildSaucer();
+  const x=player.x+Math.sin(a)*d, z=player.z+Math.cos(a)*d;
+  mesh.position.set(x,4,z);
+  scene.add(mesh);
+  saucer={x,z,dir:rnd()*Math.PI*2,mesh,life:16,turnT:0};
+  startSaucerHum();                 // announces itself, like the original
+}
+
+function updateEnemy(dt){
+  const e=enemy;
+  const dx=player.x-e.x, dz=player.z-e.z;
+  const dist=Math.hypot(dx,dz);
+  const want=Math.atan2(-dx,-dz);                       // face the player
+  let da=want-e.rot;
+  while(da> Math.PI) da-=Math.PI*2;
+  while(da<-Math.PI) da+=Math.PI*2;
+
+  if(e.avoid>0){ e.avoid-=dt; e.rot+=e.avoidDir*e.turn*dt; }
+  else e.rot+=THREE.MathUtils.clamp(da,-e.turn*dt,e.turn*dt);
+
+  let move=0;
+  if(e.type==='missile'){
+    move=e.speed;
+    e.weave+=dt*3;
+    e.mesh.position.y=1.5+Math.abs(Math.sin(e.weave*2))*2.5;   // skims and hops
+  }else{
+    if(dist>70 && Math.abs(da)<1.2) move=e.speed;
+    else if(dist<40) move=-e.speed*0.7;                        // back off
+  }
+  if(move!==0){
+    const nx=e.x-Math.sin(e.rot)*move*dt, nz=e.z-Math.cos(e.rot)*move*dt;
+    if(!hitObstacle(nx,nz,4)){ e.x=nx; e.z=nz; }
+    else if(e.avoid<=0){ e.avoid=0.9; e.avoidDir=rnd()<0.5?-1:1; }
+  }
+  e.mesh.position.x=e.x; e.mesh.position.z=e.z; e.mesh.rotation.y=e.rot;
+
+  if(e.type==='missile'){
+    if(dist<5){ killPlayer(); destroyEnemy(false); }
+  }else{
+    e.cool-=dt;
+    if(e.cool<=0 && dist<230 && Math.abs(da)<0.07 && !enemyBullet){
+      // hold fire if an obstacle is in the way
+      if(!segmentBlocked(e.x,e.z,player.x,player.z)){
+        enemyFire(e.x,e.z,e.rot);
+        e.cool=2.4+rnd()*1.8;
+      } else e.cool=0.4;
+    }
+  }
+}
+function segmentBlocked(x1,z1,x2,z2){
+  const steps=14;
+  for(let i=1;i<steps;i++){
+    const t=i/steps;
+    if(hitObstacle(x1+(x2-x1)*t, z1+(z2-z1)*t, 1)) return true;
+  }
+  return false;
+}
+function destroyEnemy(scored){
+  if(!enemy) return;
+  spawnDebris(enemy.x,enemy.z, enemy.type==='missile'?1:1.6);
+  if(scored) addScore(enemy.pts);
+  scene.remove(enemy.mesh);
+  enemy=null;
+  spawnTimer=1.6+rnd()*2;
+  sfxBoom(false);
+  if(dropship && dropship.phase!=='ascend') dropship.phase='ascend';  // cargo gone, bail out
+}
+
+function updateSaucer(dt){
+  const s=saucer;
+  s.life-=dt; s.turnT-=dt;
+  if(s.turnT<=0){ s.dir+=(rnd()-0.5)*2.4; s.turnT=1.2+rnd()*1.6; }
+  const nx=s.x-Math.sin(s.dir)*14*dt, nz=s.z-Math.cos(s.dir)*14*dt;
+  if(!hitObstacle(nx,nz,4)){ s.x=nx; s.z=nz; } else s.dir+=1.7;
+  s.mesh.position.set(s.x, 4+Math.sin(elapsed*3)*0.8, s.z);
+  s.mesh.rotation.y+=dt*1.5;
+  const pd=Math.hypot(s.x-player.x,s.z-player.z);
+  if(saucerGain) saucerGain.gain.value=Math.min(0.055, 9/Math.max(pd,60));  // louder when near
+  if(s.life<=0 || pd>700){
+    scene.remove(s.mesh); saucer=null; saucerTimer=15+rnd()*20;
+    stopSaucerHum();
+  }
+}
+
+/* ============================== EXPLOSIONS ============================= */
+const debrisGeo=[
+  new THREE.ConeGeometry(1.4,2.4,4),
+  new THREE.BoxGeometry(2,0.8,2.6),
+  new THREE.BoxGeometry(1.2,1.2,1.2),
+];
+function spawnDebris(x,z,scale){
+  for(let i=0;i<9;i++){
+    const m=wire(debrisGeo[i%debrisGeo.length]);
+    m.position.set(x,2,z);
+    m.scale.setScalar(scale*(0.6+rnd()*0.8));
+    scene.add(m);
+    const a=rnd()*Math.PI*2;
+    debris.push({m, vx:Math.sin(a)*(6+rnd()*16), vz:Math.cos(a)*(6+rnd()*16),
+      vy:14+rnd()*22, rx:(rnd()-0.5)*9, ry:(rnd()-0.5)*9, t:2.4});
+  }
+}
+function updateDebris(dt){
+  for(let i=debris.length-1;i>=0;i--){
+    const d=debris[i];
+    d.t-=dt; d.vy-=45*dt;
+    d.m.position.x+=d.vx*dt; d.m.position.z+=d.vz*dt; d.m.position.y+=d.vy*dt;
+    d.m.rotation.x+=d.rx*dt; d.m.rotation.y+=d.ry*dt;
+    if(d.m.position.y<0.4){ d.m.position.y=0.4; d.vy*=-0.35; d.vx*=0.7; d.vz*=0.7; }
+    if(d.t<=0){ scene.remove(d.m); debris.splice(i,1); }
+  }
+}
+
+/* ============================== PLAYER DEATH =========================== */
+function killPlayer(){
+  if(state!=='playing') return;
+  state='dying'; dieTimer=1.9;
+  lives--; refreshHud();
+  sfxBoom(true);
+  drawCracks();
+}
+function drawCracks(){
+  const w=crackCv.width,h=crackCv.height;
+  crackCtx.clearRect(0,0,w,h);
+  const cx=w/2+(Math.random()-0.5)*w*0.2, cy=h/2+(Math.random()-0.5)*h*0.2;
+  crackCtx.strokeStyle='rgba(56,255,68,0.8)';
+  crackCtx.shadowColor='#38ff44'; crackCtx.shadowBlur=5;
+  const n=9;
+  for(let i=0;i<n;i++){
+    const a=i/n*Math.PI*2+Math.random()*0.5;
+    let x=cx,y=cy,r=0,ang=a;
+    const reach=(0.45+Math.random()*0.25)*Math.min(w,h);
+    crackCtx.lineWidth=1.4;
+    crackCtx.beginPath(); crackCtx.moveTo(x,y);
+    while(r<reach){
+      r+=45+Math.random()*75;
+      ang=a+(Math.random()-0.5)*0.45;
+      x=cx+Math.cos(ang)*r;
+      y=cy+Math.sin(ang)*r;
+      crackCtx.lineTo(x,y);
+      // occasional short branch off the main crack
+      if(Math.random()<0.45 && r>60){
+        crackCtx.stroke();
+        crackCtx.lineWidth=0.8;
+        crackCtx.beginPath(); crackCtx.moveTo(x,y);
+        const ba=ang+(Math.random()<0.5?1:-1)*(0.5+Math.random()*0.6);
+        const br=35+Math.random()*70;
+        crackCtx.lineTo(x+Math.cos(ba)*br, y+Math.sin(ba)*br);
+        crackCtx.stroke();
+        crackCtx.lineWidth=1.4;
+        crackCtx.beginPath(); crackCtx.moveTo(x,y);
+      }
+    }
+    crackCtx.stroke();
+  }
+  // small shatter ring around the impact point
+  crackCtx.lineWidth=1;
+  crackCtx.beginPath();
+  const rr=45+Math.random()*25;
+  for(let j=0;j<=18;j++){
+    const a=j/18*Math.PI*2;
+    const r2=rr*(0.8+Math.random()*0.4);
+    const px=cx+Math.cos(a)*r2, py=cy+Math.sin(a)*r2;
+    j?crackCtx.lineTo(px,py):crackCtx.moveTo(px,py);
+  }
+  crackCtx.closePath(); crackCtx.stroke();
+  crackCv.style.opacity=1;
+}
+function afterDeath(){
+  crackCtx.clearRect(0,0,crackCv.width,crackCv.height);
+  clearCombat();
+  if(lives<=0){
+    state='gameover';
+    overlayEl.classList.remove('hidden');
+    overlayEl.querySelector('h1').textContent='GAME OVER';
+    document.getElementById('pressStart').textContent='PRESS ENTER OR CLICK TO PLAY AGAIN';
+  }else{
+    state='playing';
+    spawnTimer=1.5;
+  }
+}
+
+/* ============================== RADAR ================================== */
+const radarCv=document.getElementById('radar');
+const rctx=radarCv.getContext('2d');
+let sweep=0;
+function drawRadar(dt){
+  const W=radarCv.width,H=radarCv.height,cx=W/2,cy=H/2,R=W/2-6;
+  sweep=(sweep+dt*2.4)%(Math.PI*2);
+  rctx.clearRect(0,0,W,H);
+  rctx.strokeStyle='#38ff44'; rctx.fillStyle='#38ff44';
+  rctx.shadowColor='#38ff44'; rctx.shadowBlur=6;
+  rctx.lineWidth=1.5;
+  rctx.beginPath(); rctx.arc(cx,cy,R,0,Math.PI*2); rctx.stroke();
+  rctx.beginPath(); rctx.arc(cx,cy,R*0.5,0,Math.PI*2); rctx.stroke();
+  // forward tick + side ticks
+  rctx.beginPath();
+  rctx.moveTo(cx,cy-R); rctx.lineTo(cx,cy-R+7);
+  rctx.moveTo(cx-R,cy); rctx.lineTo(cx-R+7,cy);
+  rctx.moveTo(cx+R,cy); rctx.lineTo(cx+R-7,cy);
+  rctx.stroke();
+  // sweep
+  rctx.beginPath(); rctx.moveTo(cx,cy);
+  rctx.lineTo(cx+Math.sin(sweep)*R, cy-Math.cos(sweep)*R);
+  rctx.stroke();
+  // blips (enemy + enemy missile; saucers stay off radar, like the original)
+  if(enemy && state!=='title'){
+    const dx=enemy.x-player.x, dz=enemy.z-player.z;
+    const fwd=dx*-Math.sin(player.rot)+dz*-Math.cos(player.rot);
+    const rgt=dx* Math.cos(player.rot)+dz*-Math.sin(player.rot);
+    const d=Math.hypot(dx,dz);
+    if(d<RADAR_RANGE){
+      const s=R/RADAR_RANGE;
+      rctx.fillRect(cx+rgt*s-2.5, cy-fwd*s-2.5, 5,5);
+    }else{ // clamp to rim so you always have a bearing
+      const a=Math.atan2(rgt,fwd);
+      rctx.fillRect(cx+Math.sin(a)*(R-4)-2, cy-Math.cos(a)*(R-4)-2, 4,4);
+    }
+  }
+}
+
+/* ============================== MESSAGES =============================== */
+function updateMessages(){
+  if(state!=='playing' || !enemy){ msgEl.textContent=''; return; }
+  const dx=enemy.x-player.x, dz=enemy.z-player.z;
+  const want=Math.atan2(-dx,-dz);
+  let da=want-player.rot;
+  while(da> Math.PI) da-=Math.PI*2;
+  while(da<-Math.PI) da+=Math.PI*2;
+  const dist=Math.hypot(dx,dz);
+  msgEl.classList.add('blink');
+  if(da>0.45)       msgEl.textContent='ENEMY TO LEFT';
+  else if(da<-0.45) msgEl.textContent='ENEMY TO RIGHT';
+  else if(dist<240) msgEl.textContent='ENEMY IN RANGE';
+  else              msgEl.textContent='';
+}
+
+/* ============================== MAIN LOOP ============================== */
+const clock=new THREE.Clock();
+function tick(){
+  requestAnimationFrame(tick);
+  const dt=Math.min(clock.getDelta(),0.1);
+  elapsed+=dt;
+  update(dt);
+  renderer.render(scene,camera);
+  drawRadar(dt);
+}
+function update(dt){
+  updateLava(dt,elapsed);
+  updateDebris(dt);
+
+  if(state==='title' || state==='gameover'){
+    player.rot+=dt*0.12;                          // slow attract-mode pan
+  }
+
+  if(state==='dying'){
+    dieTimer-=dt;
+    camera.position.y=2.6+Math.sin(dieTimer*40)*0.25;   // shake
+    crackCv.style.opacity=Math.max(0,Math.min(1,dieTimer/1.2));  // cracks fade out
+    if(dieTimer<=0){ camera.position.y=2.6; afterDeath(); }
+  }
+
+  let moving=false;
+  if(state==='playing'){
+    // --- steering ---
+    const turn=1.15, speed=22, rev=14;
+    if(keys.has('ArrowLeft')||keys.has('KeyA'))  player.rot+=turn*dt;
+    if(keys.has('ArrowRight')||keys.has('KeyD')) player.rot-=turn*dt;
+    let mv=0;
+    if(keys.has('ArrowUp')||keys.has('KeyW'))   mv= speed;
+    if(keys.has('ArrowDown')||keys.has('KeyS')) mv=-rev;
+    if(mv!==0){
+      moving=true;
+      const nx=player.x-Math.sin(player.rot)*mv*dt;
+      const nz=player.z-Math.cos(player.rot)*mv*dt;
+      if(!hitObstacle(nx,nz,PLAYER_R)){ player.x=nx; player.z=nz; blockedTimer=0; }
+      else{
+        if(blockedTimer<=0) sfxThud();
+        blockedTimer=0.6;
+      }
+    }
+    blockedTimer-=dt;
+    blockedEl.textContent=blockedTimer>0?'MOTION BLOCKED BY OBJECT':'';
+
+    // --- spawning ---
+    if(!enemy){ spawnTimer-=dt; if(spawnTimer<=0) spawnEnemy(); }
+    if(!saucer && score>=2000){ saucerTimer-=dt; if(saucerTimer<=0) spawnSaucer(); }
+
+    if(enemy && enemy.dropped) updateEnemy(dt);
+  }
+  if(saucer) updateSaucer(dt);
+  if(dropship) updateDropship(dt);
+
+  // --- engine hum ---
+  if(engineGain){
+    const target=state==='playing'?(moving?0.05:0.022):0;
+    engineGain.gain.value+= (target-engineGain.gain.value)*Math.min(1,dt*8);
+    engineOsc.frequency.value=moving?55:42;
+  }
+
+  // --- player bullet ---
+  if(playerBullet){
+    const b=playerBullet;
+    b.life-=dt;
+    b.mesh.position.x+=b.vx*dt; b.mesh.position.z+=b.vz*dt;
+    const bx=b.mesh.position.x, bz=b.mesh.position.z;
+    let dead=b.life<=0 || hitObstacle(bx,bz,0.5);
+    if(!dead && enemy && enemy.mesh.position.y<5
+       && Math.hypot(enemy.x-bx,enemy.z-bz)<(enemy.type==='missile'?5:6.5)){
+      destroyEnemy(true); dead=true;
+    }
+    if(!dead && saucer && Math.hypot(saucer.x-bx,saucer.z-bz)<5.5){
+      spawnDebris(saucer.x,saucer.z,1.1); addScore(5000); sfxBoom(false);
+      scene.remove(saucer.mesh); saucer=null; saucerTimer=18+rnd()*20; dead=true;
+      stopSaucerHum();
+    }
+    if(dead){ scene.remove(b.mesh); playerBullet=null; }
+  }
+  // --- enemy bullet ---
+  if(enemyBullet){
+    const b=enemyBullet;
+    b.life-=dt;
+    b.mesh.position.x+=b.vx*dt; b.mesh.position.z+=b.vz*dt;
+    const bx=b.mesh.position.x, bz=b.mesh.position.z;
+    let dead=b.life<=0 || hitObstacle(bx,bz,0.5);
+    if(!dead && state==='playing' && Math.hypot(player.x-bx,player.z-bz)<3.2){
+      killPlayer(); dead=true;
+    }
+    if(dead){ scene.remove(b.mesh); enemyBullet=null; }
+  }
+
+  updateMessages();
+
+  // --- camera & skyline follow ---
+  camera.position.x=player.x; camera.position.z=player.z;
+  camera.rotation.set(0,player.rot,0);
+  skyline.position.set(player.x,0,player.z);
+}
+tick();
+</script>
+</body>
+</html>
