@@ -405,7 +405,7 @@ const player={x:0,z:0,rot:0};
 let state='title';           // title | playing | dying | gameover
 let score=0, lives=START_LIVES, bonusGiven=false;
 let hiscore=+(localStorage.getItem('bz_hiscore')||0);
-let enemy=null, saucer=null, dropship=null;
+let enemy=null, saucer=null, dropships=[];
 let playerBullet=null, enemyBullet=null;
 let spawnTimer=1.5, saucerTimer=12, dieTimer=0, blockedTimer=0;
 const debris=[];
@@ -459,7 +459,8 @@ function startGame(){
 function clearCombat(){
   if(enemy){ scene.remove(enemy.mesh); enemy=null; stopMissileWhine(); }
   if(saucer){ scene.remove(saucer.mesh); saucer=null; stopSaucerHum(); }
-  if(dropship){ scene.remove(dropship.mesh); dropship=null; stopDropHum(); }
+  for(const d of dropships) scene.remove(d.mesh);
+  dropships=[]; stopDropHum();
   if(playerBullet){ scene.remove(playerBullet.mesh); playerBullet=null; }
   if(enemyBullet){ scene.remove(enemyBullet.mesh); enemyBullet=null; }
 }
@@ -524,31 +525,37 @@ function spawnDropship(x,z,rot){
   const m=buildDropship();
   m.position.set(x,87,z); m.rotation.y=rot;
   scene.add(m);
-  dropship={mesh:m, y:87, phase:'descend', hold:0.6};
+  // a list: a departing ship may still be climbing out while the next delivery descends
+  dropships.push({mesh:m, y:87, phase:'descend', hold:0.6, carrying:true});
   startDropHum();
 }
-function updateDropship(dt){
-  const d=dropship;
-  if(d.phase==='descend'){
-    d.y-=28*dt;
-    if(enemy && !enemy.dropped) enemy.mesh.position.y=Math.max(0,d.y-7);
-    if(d.y<=7){
-      d.y=7; d.phase='hold';
-      if(enemy && !enemy.dropped) enemy.mesh.position.y=0;
-      sfxTouchdown();
+function updateDropships(dt){
+  for(let i=dropships.length-1;i>=0;i--){
+    const d=dropships[i];
+    if(d.phase==='descend'){
+      d.y-=28*dt;
+      if(d.carrying && enemy && !enemy.dropped) enemy.mesh.position.y=Math.max(0,d.y-7);
+      if(d.y<=7){
+        d.y=7; d.phase='hold';
+        if(d.carrying && enemy && !enemy.dropped) enemy.mesh.position.y=0;
+        sfxTouchdown();
+      }
+    }else if(d.phase==='hold'){
+      d.hold-=dt;
+      if(d.hold<=0){
+        d.phase='ascend';
+        if(d.carrying && enemy) enemy.dropped=true;   // cargo released, tank goes live
+        d.carrying=false;
+      }
+    }else{
+      d.y+=40*dt;
+      if(d.y>170){ scene.remove(d.mesh); dropships.splice(i,1); continue; }
     }
-  }else if(d.phase==='hold'){
-    d.hold-=dt;
-    if(d.hold<=0){
-      d.phase='ascend';
-      if(enemy) enemy.dropped=true;      // cargo released, tank goes live
-    }
-  }else{
-    d.y+=40*dt;
-    if(d.y>170){ scene.remove(d.mesh); dropship=null; stopDropHum(); return; }
+    d.mesh.position.y=d.y;
   }
-  d.mesh.position.y=d.y;
-  if(dropSnd){                                       // thrusters follow altitude
+  if(!dropships.length){ stopDropHum(); return; }
+  if(dropSnd){                                       // thrusters follow lead ship's altitude
+    const d=dropships[0];
     const f=45+d.y*0.8;
     dropSnd.o1.frequency.value=f;
     dropSnd.o2.frequency.value=f*1.03;
@@ -629,7 +636,8 @@ function destroyEnemy(scored){
   spawnTimer=1.6+rnd()*2;
   stopMissileWhine();
   sfxBoom(false);
-  if(dropship && dropship.phase!=='ascend') dropship.phase='ascend';  // cargo gone, bail out
+  for(const d of dropships)                                           // cargo gone, bail out
+    if(d.carrying){ d.phase='ascend'; d.carrying=false; }
 }
 
 function updateSaucer(dt){
@@ -854,7 +862,7 @@ function update(dt){
     if(enemy && enemy.dropped) updateEnemy(dt);
   }
   if(saucer) updateSaucer(dt);
-  if(dropship) updateDropship(dt);
+  if(dropships.length) updateDropships(dt);
 
   // --- engine hum ---
   if(engineGain){
