@@ -6,6 +6,8 @@ sound — lives in one `index.html`.
 
 **[▶ Play it now](https://thoracle.github.io/danger-zone/)**
 
+![Danger Zone gameplay — enemy tank in the sights](screenshot.png)
+
 ## Controls
 
 | Input | Action |
